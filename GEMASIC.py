@@ -26,10 +26,6 @@ BANNER = r"""
    Beasiswa Cinta Bergema - Kabupaten Jember
 """
 
-# Dokumen yang diperiksa tiap jenis verifikator (selain itu diperiksa verifikator Umum)
-DOKUMEN_TAHFIDZ = "('Sertifikat Hafalan Al-Quran')"
-DOKUMEN_PTN = "('Kartu Tanda Mahasiswa (KTM)', 'Transkrip Nilai')"
-
 try:
     conn = psycopg2.connect(dbname="GEMASIC", user="postgres",
                             password="anjaybasda", host="localhost", port="5432")
@@ -214,7 +210,7 @@ def pilih_id(sql, params, kolom, label):
 
 def sinkron_status(id_pendaftaran):
     """Perbarui status_pendaftaran (Menunggu <-> Diverifikasi) dari kondisi dokumen pendaftaran tsb:
-    semua dokumen sudah diperiksa dan tidak ada yang perlu perbaikan -> Diverifikasi."""
+    semua dokumen sudah diperiksa dan tidak ada yang berstatus 'Tidak Valid' -> Diverifikasi."""
     ada_dokumen = ambil_satu("SELECT 1 FROM dokumen_persyaratan WHERE id_pendaftaran = %s LIMIT 1",
                              (id_pendaftaran,))
     if ada_dokumen is None:
@@ -224,7 +220,7 @@ def sinkron_status(id_pendaftaran):
         WHERE d.id_pendaftaran = %s
           AND (NOT EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen)
                OR EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen
-                          AND v.catatan_verifikasi LIKE 'Perbaikan%%'))
+                          AND v.status_verifikasi = 'Tidak Valid'))
         LIMIT 1""", (id_pendaftaran,))
     if belum is None:
         ubah("""UPDATE pendaftaran SET status_pendaftaran = 'Diverifikasi'
@@ -239,16 +235,18 @@ def sinkron_status(id_pendaftaran):
 # =====================================================
 def login():
     """Kembalikan (id_pengguna, nama, role) atau None.
-    Role: ada di tabel mahasiswa -> mahasiswa, ada di verifikator -> verifikator, selain itu -> petugas."""
+    Role: jenis_pengguna = Mahasiswa -> mahasiswa; jabatan petugas = Verifikator -> verifikator;
+    selain itu (Petugas Pencairan) -> petugas."""
     judul("LOGIN")
     email = tanya("Email")
     password = tanya_password("Password")
     data = ambil_satu("""
         SELECT p.id_pengguna, p.nama_pengguna, p.status_akun::text,
-               CASE WHEN EXISTS (SELECT 1 FROM mahasiswa m WHERE m.id_pengguna = p.id_pengguna) THEN 'mahasiswa'
-                    WHEN EXISTS (SELECT 1 FROM verifikator v WHERE v.id_pengguna = p.id_pengguna) THEN 'verifikator'
+               CASE WHEN p.jenis_pengguna::text = 'Mahasiswa' THEN 'mahasiswa'
+                    WHEN pt.jabatan::text = 'Verifikator' THEN 'verifikator'
                     ELSE 'petugas' END
         FROM pengguna p
+        LEFT JOIN petugas pt ON pt.id_pengguna = p.id_pengguna
         WHERE lower(p.email) = lower(%s) AND p.password = %s""", (email, password))
     if data is None:
         print("Email atau password salah.")
@@ -303,8 +301,10 @@ def register_mahasiswa():
             baris = cur.fetchone()
         id_prodi = baris[0]
 
-        cur.execute("""INSERT INTO pengguna (nik, nama_pengguna, email, password, status_akun)
-                       VALUES (%s, %s, %s, %s, 'Aktif') RETURNING id_pengguna""", (nik, nama, email, password))
+        # jenis_pengguna wajib diisi (NOT NULL) -> 'Mahasiswa'
+        cur.execute("""INSERT INTO pengguna (nik, nama_pengguna, email, password, status_akun, jenis_pengguna)
+                       VALUES (%s, %s, %s, %s, 'Aktif', 'Mahasiswa') RETURNING id_pengguna""",
+                    (nik, nama, email, password))
         id_pengguna = cur.fetchone()[0]
 
         cur.execute("""INSERT INTO mahasiswa (id_pengguna, nim, tanggal_lahir, no_hp,
@@ -340,7 +340,7 @@ def mhs_daftar(uid):
 
 def mhs_upload(uid):
     judul("UPLOAD DOKUMEN")
-    # Dokumen sekarang melekat pada satu pendaftaran, jadi mahasiswa harus sudah mendaftar
+    # Dokumen melekat pada satu pendaftaran, jadi mahasiswa harus sudah mendaftar
     if ambil_satu("SELECT 1 FROM pendaftaran WHERE id_pengguna = %s LIMIT 1", (uid,)) is None:
         print("Kamu belum mendaftar beasiswa. Daftar dulu lewat menu Daftar beasiswa.")
         return
@@ -352,31 +352,40 @@ def mhs_upload(uid):
         ORDER BY 1""", (uid,), ["ID", "Jalur", "Tanggal daftar", "Status"], "ID pendaftaran")
     if id_pd == 0:
         return
+
+    # Setiap dokumen harus terkait satu persyaratan milik jalur pendaftaran tsb
+    jalur = ambil_satu("SELECT id_jalur FROM pendaftaran WHERE id_pendaftaran = %s", (id_pd,))
+    id_syarat = pilih_id("""SELECT id_persyaratan, nama_persyaratan FROM persyaratan
+                            WHERE id_jalur = %s ORDER BY 1""", (jalur[0],),
+                         ["ID", "Persyaratan"], "ID persyaratan")
+    if id_syarat == 0:
+        return
     id_jenis = pilih_id("SELECT id_jenis_dokumen, nama_jenis_dokumen FROM jenis_dokumen ORDER BY 1", (),
                         ["ID", "Jenis dokumen"], "ID jenis dokumen")
     if id_jenis == 0:
         return
     nama_file = tanya("Nama file (contoh: ktp_saya.pdf)")
-    if ubah("""INSERT INTO dokumen_persyaratan (nama_file, tanggal_upload, id_jenis_dokumen, id_pendaftaran)
-               VALUES (%s, CURRENT_DATE, %s, %s)""", (nama_file, id_jenis, id_pd)):
+    if ubah("""INSERT INTO dokumen_persyaratan (nama_file, tanggal_upload, id_jenis_dokumen,
+                                                id_pendaftaran, id_persyaratan)
+               VALUES (%s, CURRENT_DATE, %s, %s, %s)""", (nama_file, id_jenis, id_pd, id_syarat)):
         sinkron_status(id_pd)       # dokumen baru belum diperiksa -> status kembali Menunggu
         print("Dokumen tersimpan, menunggu verifikasi.")
 
 
 def mhs_perbaiki(uid):
     judul("LENGKAPI BERKAS PERBAIKAN")
-    # Dokumen perlu perbaikan = punya verifikasi dengan catatan berawalan "Perbaikan"
+    # Dokumen perlu perbaikan = punya verifikasi dengan status_verifikasi 'Tidak Valid'
     id_dok = pilih_id("""
         SELECT d.id_dokumen, jd.nama_jenis_dokumen, d.nama_file,
-               (SELECT v.catatan_verifikasi FROM verifikasi v
-                WHERE v.id_dokumen = d.id_dokumen AND v.catatan_verifikasi LIKE 'Perbaikan%%'
-                ORDER BY v.id_verifikasi DESC LIMIT 1)
+               COALESCE((SELECT v.catatan_verifikasi FROM verifikasi v
+                         WHERE v.id_dokumen = d.id_dokumen AND v.status_verifikasi = 'Tidak Valid'
+                         ORDER BY v.id_verifikasi DESC LIMIT 1), '-')
         FROM dokumen_persyaratan d
         JOIN pendaftaran pd ON pd.id_pendaftaran = d.id_pendaftaran
         JOIN jenis_dokumen jd ON jd.id_jenis_dokumen = d.id_jenis_dokumen
         WHERE pd.id_pengguna = %s
           AND EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen
-                      AND v.catatan_verifikasi LIKE 'Perbaikan%%')
+                      AND v.status_verifikasi = 'Tidak Valid')
         ORDER BY 1""", (uid,), ["ID", "Jenis", "File lama", "Catatan verifikator"], "ID dokumen")
     if id_dok == 0:
         return
@@ -384,8 +393,8 @@ def mhs_perbaiki(uid):
     try:
         cur.execute("""UPDATE dokumen_persyaratan SET nama_file = %s, tanggal_upload = CURRENT_DATE
                        WHERE id_dokumen = %s""", (nama_file, id_dok))
-        # Hapus catatan perbaikan lama agar dokumen diperiksa ulang
-        cur.execute("""DELETE FROM verifikasi WHERE id_dokumen = %s AND catatan_verifikasi LIKE 'Perbaikan%%'""",
+        # Hapus hasil 'Tidak Valid' lama agar dokumen diperiksa ulang
+        cur.execute("""DELETE FROM verifikasi WHERE id_dokumen = %s AND status_verifikasi = 'Tidak Valid'""",
                     (id_dok,))
         conn.commit()
         pemilik = ambil_satu("SELECT id_pendaftaran FROM dokumen_persyaratan WHERE id_dokumen = %s", (id_dok,))
@@ -413,7 +422,7 @@ def mhs_status(uid):
     baris = ambil_semua("""
         SELECT d.id_dokumen, d.id_pendaftaran, jd.nama_jenis_dokumen, d.nama_file,
                CASE WHEN EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen
-                                 AND v.catatan_verifikasi LIKE 'Perbaikan%%') THEN 'Perlu perbaikan'
+                                 AND v.status_verifikasi = 'Tidak Valid') THEN 'Perlu perbaikan'
                     WHEN EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen) THEN 'Terverifikasi'
                     ELSE 'Menunggu' END,
                COALESCE((SELECT v.catatan_verifikasi FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen
@@ -428,13 +437,20 @@ def mhs_status(uid):
 
 def mhs_pengumuman(uid):
     judul("PENGUMUMAN")
-    baris = ambil_semua("""SELECT tanggal_publikasi, judul, isi_pengumuman FROM pengumuman
-                           WHERE status_pengumuman = 'Terbit' ORDER BY tanggal_publikasi DESC, id_pengumuman DESC""")
+    baris = ambil_semua("""SELECT id_pengumuman, tanggal_publikasi, judul, isi_pengumuman FROM pengumuman
+                           WHERE status_pengumuman = 'Dipublikasikan'
+                           ORDER BY tanggal_publikasi DESC, id_pengumuman DESC""")
     if len(baris) == 0:
         print("(belum ada pengumuman)")
     for b in baris:
-        print("\n[" + str(b[0]) + "] " + b[1])
-        print("  " + b[2])
+        print("\n[" + str(b[1]) + "] " + b[2])
+        print("  " + b[3])
+        # Catat di cek_pengumuman bahwa mahasiswa ini sudah melihat pengumuman tsb (sekali saja)
+        ubah("""INSERT INTO cek_pengumuman (tanggal_cek, id_pengumuman, id_mahasiswa)
+                SELECT CURRENT_DATE, %s, %s
+                WHERE NOT EXISTS (SELECT 1 FROM cek_pengumuman
+                                  WHERE id_pengumuman = %s AND id_mahasiswa = %s)""",
+             (b[0], uid, b[0], uid))
 
 
 def mhs_rekening(uid):
@@ -449,19 +465,18 @@ def mhs_rekening(uid):
         if ambil_satu("SELECT 1 FROM rekening_bank WHERE nomor_rekening = %s", (nomor,)) is not None:
             print("Nomor rekening sudah terdaftar.")
             return
-        # Rekening ditangani petugas pencairan yang paling sedikit menangani rekening
+        # Rekening ditangani petugas berjabatan Petugas Pencairan yang paling sedikit menangani rekening
         petugas = ambil_satu("""
-            SELECT p.id_pengguna FROM pengguna p
-            LEFT JOIN rekening_bank r ON r.id_pengguna = p.id_pengguna
-            WHERE p.id_pengguna NOT IN (SELECT id_pengguna FROM mahasiswa)
-              AND p.id_pengguna NOT IN (SELECT id_pengguna FROM verifikator)
-            GROUP BY p.id_pengguna
-            ORDER BY COUNT(r.id_rekening), p.id_pengguna LIMIT 1""")
+            SELECT pt.id_pengguna FROM petugas pt
+            LEFT JOIN rekening_bank r ON r.id_petugas = pt.id_pengguna
+            WHERE pt.jabatan = 'Petugas Pencairan'
+            GROUP BY pt.id_pengguna
+            ORDER BY COUNT(r.id_rekening), pt.id_pengguna LIMIT 1""")
         if petugas is None:
             print("Belum ada petugas pencairan.")
         elif ubah("""INSERT INTO rekening_bank (nama_bank, nomor_rekening, nama_pemilik_rekening,
-                                               status_validasi, saldo_rekening, id_pengguna, id_mahasiswa)
-                     VALUES (%s, %s, %s, 'Belum Valid', 0, %s, %s)""", (bank, nomor, atas_nama, petugas[0], uid)):
+                                               status_validasi, saldo_rekening, id_mahasiswa, id_petugas)
+                     VALUES (%s, %s, %s, 'Belum Valid', 0, %s, %s)""", (bank, nomor, atas_nama, uid, petugas[0])):
             print("Rekening diajukan, menunggu validasi petugas pencairan.")
 
 
@@ -489,14 +504,8 @@ def dashboard_mahasiswa(uid, nama):
 
 
 # =====================================================
-# 6. FITUR VERIFIKATOR
+# 6. FITUR VERIFIKATOR (petugas berjabatan Verifikator)
 # =====================================================
-def jenis_verifikator(uid):
-    """Kembalikan 'Umum', 'Tahfidz', atau 'PTN'."""
-    data = ambil_satu("SELECT jenis_verifikator::text FROM verifikator WHERE id_pengguna = %s", (uid,))
-    return data[0]
-
-
 def vf_pendaftaran(uid):
     judul("DATA PENDAFTARAN")
     baris = ambil_semua("""
@@ -514,40 +523,29 @@ def vf_pendaftaran(uid):
 
 def vf_verifikasi(uid):
     judul("VERIFIKASI DOKUMEN")
-    jenis = jenis_verifikator(uid)
-    print("Verifikator " + jenis)
 
-    # Tiap jenis verifikator hanya memeriksa dokumen miliknya
-    if jenis == "Tahfidz":
-        filter_jenis = "jd.nama_jenis_dokumen IN " + DOKUMEN_TAHFIDZ
-    elif jenis == "PTN":
-        filter_jenis = "jd.nama_jenis_dokumen IN " + DOKUMEN_PTN
-    else:
-        filter_jenis = ("jd.nama_jenis_dokumen NOT IN " + DOKUMEN_TAHFIDZ +
-                        " AND jd.nama_jenis_dokumen NOT IN " + DOKUMEN_PTN)
-
-    # Daftar dokumen yang belum pernah diperiksa oleh verifikator ini
-    sql = """
+    # Daftar dokumen yang belum pernah diperiksa (belum punya hasil verifikasi sama sekali)
+    id_dok = pilih_id("""
         SELECT d.id_dokumen, pg.nama_pengguna, jd.nama_jenis_dokumen, d.nama_file
         FROM dokumen_persyaratan d
         JOIN jenis_dokumen jd ON jd.id_jenis_dokumen = d.id_jenis_dokumen
         JOIN pendaftaran pd ON pd.id_pendaftaran = d.id_pendaftaran
         JOIN pengguna pg ON pg.id_pengguna = pd.id_pengguna
-        WHERE NOT EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen AND v.id_verifikator = %s)
-          AND """ + filter_jenis + " ORDER BY 1"
-    id_dok = pilih_id(sql, (uid,), ["ID", "Mahasiswa", "Jenis", "File"], "ID dokumen")
+        WHERE NOT EXISTS (SELECT 1 FROM verifikasi v WHERE v.id_dokumen = d.id_dokumen)
+        ORDER BY 1""", (), ["ID", "Mahasiswa", "Jenis", "File"], "ID dokumen")
     if id_dok == 0:
         return
 
-    hasil = menu("HASIL", ["Valid", "Perbaikan"])
-    if hasil == "Perbaikan":
-        catatan = "Perbaikan: " + tanya("Alasan perbaikan")      # awalan "Perbaikan" = berkas perlu diperbaiki
+    hasil = menu("HASIL", ["Valid", "Tidak Valid"])
+    if hasil == "Tidak Valid":
+        catatan = tanya("Alasan (berkas perlu diperbaiki)")
     else:
         catatan = input("Catatan verifikasi (boleh kosong): ").strip()
         if catatan == "":
             catatan = None
-    if ubah("""INSERT INTO verifikasi (tanggal_verifikasi, catatan_verifikasi, id_verifikator, id_dokumen)
-               VALUES (CURRENT_DATE, %s, %s, %s)""", (catatan, uid, id_dok)):
+    if ubah("""INSERT INTO verifikasi (tanggal_verifikasi, catatan_verifikasi, status_verifikasi,
+                                       id_petugas, id_dokumen)
+               VALUES (CURRENT_DATE, %s, %s, %s, %s)""", (catatan, hasil, uid, id_dok)):
         pemilik = ambil_satu("SELECT id_pendaftaran FROM dokumen_persyaratan WHERE id_dokumen = %s", (id_dok,))
         sinkron_status(pemilik[0])
         print("Hasil verifikasi disimpan.")
@@ -571,7 +569,7 @@ def vf_nilai(uid):
         catatan = None
     try:
         cur.execute("""INSERT INTO penilaian (nilai, catatan_penilaian, tanggal_penilaian,
-                                              id_pendaftaran, id_pengguna)
+                                              id_pendaftaran, id_petugas)
                        VALUES (%s, %s, CURRENT_DATE, %s, %s)""", (nilai, catatan, id_pd, uid))
         cur.execute("UPDATE pendaftaran SET status_pendaftaran = 'Dinilai' WHERE id_pendaftaran = %s", (id_pd,))
         conn.commit()
@@ -595,8 +593,15 @@ def vf_tetapkan(uid):
         ORDER BY 1""", (), ["ID", "Mahasiswa", "Jalur", "Rata-rata nilai"], "ID pendaftaran")
     if id_pd == 0:
         return
-    data = ambil_satu("SELECT id_jalur FROM pendaftaran WHERE id_pendaftaran = %s", (id_pd,))
-    id_jalur = data[0]
+    info = ambil_satu("""
+        SELECT pg.nama_pengguna, j.id_jalur, j.nama_jalur
+        FROM pendaftaran pd
+        JOIN pengguna pg ON pg.id_pengguna = pd.id_pengguna
+        JOIN jalur_beasiswa j ON j.id_jalur = pd.id_jalur
+        WHERE pd.id_pendaftaran = %s""", (id_pd,))
+    nama_mhs = info[0]
+    id_jalur = info[1]
+    nama_jalur = info[2]
 
     keputusan = menu("KEPUTUSAN", ["Diterima", "Ditolak"])
     if keputusan == "Diterima":
@@ -614,13 +619,32 @@ def vf_tetapkan(uid):
     catatan = input("Catatan keputusan (boleh kosong): ").strip()
     if catatan == "":
         catatan = None
+
+    # Penetapan wajib terkait satu pengumuman, jadi pengumuman hasil seleksi dibuat lebih dulu
+    judul_umum = "Hasil Seleksi " + nama_jalur + " atas nama " + nama_mhs
+    if keputusan == "Diterima":
+        isi = "Selamat, " + nama_mhs + " dinyatakan DITERIMA sebagai penerima " + nama_jalur + "."
+    else:
+        isi = "Mohon maaf, " + nama_mhs + " dinyatakan DITOLAK pada " + nama_jalur + "."
+        if catatan is not None:
+            isi = isi + " Alasan: " + catatan
+
+    # Pengumuman + penetapan + status pendaftaran dalam satu transaksi
     try:
+        cur.execute("""INSERT INTO pengumuman (judul, isi_pengumuman, tanggal_publikasi,
+                                               status_pengumuman, id_petugas)
+                       VALUES (%s, %s, CURRENT_DATE, 'Draft', %s) RETURNING id_pengumuman""",
+                    (judul_umum[:100], isi, uid))
+        id_pengumuman = cur.fetchone()[0]
+        # id_pengguna dan id_petugas sama-sama diisi petugas yang menetapkan
         cur.execute("""INSERT INTO penetapan (tanggal_penetapan, status_keputusan, catatan_keputusan,
-                                              id_pengguna, id_pendaftaran)
-                       VALUES (CURRENT_DATE, %s, %s, %s, %s)""", (keputusan, catatan, uid, id_pd))
+                                              id_pengguna, id_petugas, id_pendaftaran, id_pengumuman)
+                       VALUES (CURRENT_DATE, %s, %s, %s, %s, %s, %s)""",
+                    (keputusan, catatan, uid, uid, id_pd, id_pengumuman))
         cur.execute("UPDATE pendaftaran SET status_pendaftaran = 'Ditetapkan' WHERE id_pendaftaran = %s", (id_pd,))
         conn.commit()
         print("Keputusan " + keputusan + " tersimpan.")
+        print("Pengumuman hasil dibuat berstatus Draft. Terbitkan lewat menu Pengumuman.")
     except Exception as e:
         conn.rollback()
         print("[ERROR]", str(e).split("\n")[0])
@@ -633,27 +657,18 @@ def vf_pengumuman(uid):
                                FROM pengumuman ORDER BY 1""")
         tampil_tabel(["ID", "Judul", "Tanggal", "Status"], baris)
     elif pilih == "Buat baru":
-        # Pengumuman selalu terkait satu penetapan
-        id_t = pilih_id("""
-            SELECT t.id_penetapan, pg.nama_pengguna, j.nama_jalur, t.status_keputusan::text
-            FROM penetapan t
-            JOIN pendaftaran pd ON pd.id_pendaftaran = t.id_pendaftaran
-            JOIN pengguna pg ON pg.id_pengguna = pd.id_pengguna
-            JOIN jalur_beasiswa j ON j.id_jalur = pd.id_jalur
-            ORDER BY 1""", (), ["ID Penetapan", "Mahasiswa", "Jalur", "Keputusan"], "ID penetapan")
-        if id_t != 0:
-            status = menu("STATUS", ["Draft", "Terbit"])
-            judul_baru = tanya("Judul")
-            isi = tanya("Isi")
-            if ubah("""INSERT INTO pengumuman (judul, isi_pengumuman, tanggal_publikasi, status_pengumuman,
-                                               id_penetapan, id_pengguna)
-                       VALUES (%s, %s, CURRENT_DATE, %s, %s, %s)""", (judul_baru, isi, status, id_t, uid)):
-                print("Pengumuman disimpan.")
+        # Pengumuman umum (tidak terikat penetapan; pengumuman hasil seleksi dibuat otomatis saat penetapan)
+        status = menu("STATUS", ["Draft", "Dipublikasikan"])
+        judul_baru = tanya("Judul")
+        isi = tanya("Isi")
+        if ubah("""INSERT INTO pengumuman (judul, isi_pengumuman, tanggal_publikasi, status_pengumuman, id_petugas)
+                   VALUES (%s, %s, CURRENT_DATE, %s, %s)""", (judul_baru, isi, status, uid)):
+            print("Pengumuman disimpan.")
     elif pilih == "Terbitkan draft":
         id_p = pilih_id("SELECT id_pengumuman, judul FROM pengumuman WHERE status_pengumuman = 'Draft' ORDER BY 1",
                         (), ["ID", "Judul"], "ID pengumuman")
         if id_p != 0:
-            if ubah("""UPDATE pengumuman SET status_pengumuman = 'Terbit', tanggal_publikasi = CURRENT_DATE
+            if ubah("""UPDATE pengumuman SET status_pengumuman = 'Dipublikasikan', tanggal_publikasi = CURRENT_DATE
                        WHERE id_pengumuman = %s""", (id_p,)):
                 print("Pengumuman diterbitkan.")
 
@@ -661,7 +676,7 @@ def vf_pengumuman(uid):
 def dashboard_verifikator(uid, nama):
     while True:
         banner()
-        print("Halo, " + nama + "! (Verifikator " + jenis_verifikator(uid) + ")")
+        print("Halo, " + nama + "! (Verifikator)")
         pilih = menu("MENU VERIFIKATOR", ["Data pendaftaran", "Verifikasi dokumen", "Nilai pendaftar",
                                           "Tetapkan penerima", "Pengumuman", "Logout"])
         if pilih == "Data pendaftaran":
@@ -680,7 +695,7 @@ def dashboard_verifikator(uid, nama):
 
 
 # =====================================================
-# 7. FITUR PETUGAS PENCAIRAN
+# 7. FITUR PETUGAS PENCAIRAN (petugas berjabatan Petugas Pencairan)
 # =====================================================
 def pt_penerima(uid):
     judul("PENERIMA BEASISWA")
@@ -710,7 +725,8 @@ def pt_validasi(uid):
     if id_rek == 0:
         return
     if input("Nama pemilik sesuai dan rekening aktif? Validasi (y/n): ") == "y":
-        if ubah("""UPDATE rekening_bank SET status_validasi = 'Valid', id_pengguna = %s
+        # Petugas yang memvalidasi dicatat di id_petugas
+        if ubah("""UPDATE rekening_bank SET status_validasi = 'Valid', id_petugas = %s
                    WHERE id_rekening = %s""", (uid, id_rek)):
             print("Rekening divalidasi.")
 
@@ -756,17 +772,18 @@ def pt_cairkan(uid):
     sudah_ada = ambil_satu("SELECT id_pencairan FROM pencairan WHERE id_penetapan = %s", (id_t,))
 
     # Pencairan + pengurangan sisa anggaran dalam satu transaksi
+    # id_pengguna dan id_petugas sama-sama diisi petugas pencairan yang memproses
     try:
         if sudah_ada is not None:      # sebelumnya Tertunda: ubah jadi Berhasil
             cur.execute("UPDATE pencairan SET status_pencairan = 'Berhasil', tanggal_pencairan = CURRENT_DATE, "
                         "nominal = %s, referensi_transaksi = " + referensi + ", id_rekening = %s, "
-                        "id_pengguna = %s, id_anggaran = %s WHERE id_penetapan = %s",
-                        (nominal, rek[0], uid, anggaran[0], id_t))
+                        "id_pengguna = %s, id_petugas = %s, id_anggaran = %s WHERE id_penetapan = %s",
+                        (nominal, rek[0], uid, uid, anggaran[0], id_t))
         else:
             cur.execute("INSERT INTO pencairan (tanggal_pencairan, nominal, status_pencairan, referensi_transaksi, "
-                        "id_penetapan, id_rekening, id_pengguna, id_anggaran) "
-                        "VALUES (CURRENT_DATE, %s, 'Berhasil', " + referensi + ", %s, %s, %s, %s)",
-                        (nominal, id_t, rek[0], uid, anggaran[0]))
+                        "id_penetapan, id_rekening, id_pengguna, id_anggaran, id_petugas) "
+                        "VALUES (CURRENT_DATE, %s, 'Berhasil', " + referensi + ", %s, %s, %s, %s, %s)",
+                        (nominal, id_t, rek[0], uid, anggaran[0], uid))
         cur.execute("UPDATE anggaran_beasiswa SET sisa_anggaran = sisa_anggaran - %s WHERE id_anggaran = %s",
                     (nominal, anggaran[0]))
         conn.commit()
